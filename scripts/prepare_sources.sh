@@ -292,6 +292,9 @@ apply_fix proven "$ROOT/patches/kernel/0003-wlan-gro-flush-on-low-tput.patch"
 # IPv4 list receive path: deliver each packet once, as upstream 4.19 does.
 # Proven: it is in build 171, which boots and is in daily use.
 apply_fix proven "$ROOT/patches/kernel/0004-ipv4-list-rcv-single-delivery.patch"
+# Per-cluster schedutil: little and big cluster get their own tunables and
+# defaults (see the patch header). Not booted on a phone yet.
+apply_fix proven "$ROOT/patches/kernel/0007-per-cluster-schedutil.patch"
 # GPU floor as a frequency, adjustable at run time (see the patch header).
 # Valhall build only: the stock-GPU patch removes the floor altogether.
 if [[ -z "${KERNEL_GPU_PATCH:-}" ]]; then
