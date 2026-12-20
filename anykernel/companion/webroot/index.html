@@ -1447,7 +1447,7 @@
       ["GPU range", (st.GPU_FLOOR === "unsupported" ? "no floor" : mhz(st.GPU_FLOOR)) + " – " + mhz(st.GPU_CEIL)],
       ["GPU headroom", st.NOW_gpu_margin ? st.NOW_gpu_margin + " %" : "–"],
       ["Touch boost (MediaTek)", st.LUMI_STATE === "supported" ? "never triggered by this ROM" : touchText(st.NOW_touch), "prose"],
-      ["CPU speed-up wait", rampText(st.NOW_ramp)],
+      ["CPU speed-up wait", rampText(st.NOW_ramp) + (st.NOW_ramp_big ? " (little) · " + rampText(st.NOW_ramp_big) + " (big)" : "")],
       ["CPU temperature", degC(st.TEMP_CPU)],
       ["Battery temperature", degC(st.TEMP_BATT)],
       ["Heat guard", guardText(), "prose"]
