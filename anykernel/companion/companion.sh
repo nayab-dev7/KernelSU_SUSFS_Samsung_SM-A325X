@@ -55,11 +55,29 @@ PPM=$R/proc/ppm/policy
 GED_HAL=$R/sys/kernel/ged/hal
 GED_PARAM=$R/sys/module/ged/parameters
 BATT=$R/sys/class/power_supply/battery
-# schedutil has one set of tunables for both clusters on this kernel (no
-# governor per policy). usrtch is MediaTek's touch boost (perfmgr).
+# schedutil: kernels with per-cluster tunables have one folder per cluster
+# (SU0 = little, SU6 = big); older builds have one global set (SU).
+# usrtch is MediaTek's touch boost (perfmgr).
 SU=$R/sys/devices/system/cpu/cpufreq/schedutil
+SU0=$R/sys/devices/system/cpu/cpufreq/policy0/schedutil
+SU6=$R/sys/devices/system/cpu/cpufreq/policy6/schedutil
 TCH=$R/proc/perfmgr/tchbst/user/usrtch
 EMMC=$R/sys/block/mmcblk0/queue
+# su_dirs: the schedutil folders that exist (per cluster, else the global one).
+su_dirs() {
+  _sdirs=""
+  [ -d "$SU0" ] && _sdirs="$SU0"
+  [ -d "$SU6" ] && _sdirs="$_sdirs $SU6"
+  if [ -z "$_sdirs" ] && [ -d "$SU" ]; then _sdirs="$SU"; fi
+  echo $_sdirs
+}
+# su_key <folder>: suffix of its saved values (big cluster: 6, else none).
+su_key() { if [ "$1" = "$SU6" ]; then echo 6; fi; }
+# su_get <file> [big]: a value of the little (or global) folder, or of the big one.
+su_get() {
+  if [ "$2" = big ]; then rd "$SU6/$1"; return; fi
+  for _sf in $(su_dirs); do rd "$_sf/$1"; return; done
+}
 # The kernel's control file for the companion app (kernels built with it).
 # Every process has it in its own /proc folder; it is the same file.
 CTL=$R/proc/self/a325x_ctl
@@ -155,8 +173,11 @@ snapshot_defaults() {
   snap iosched "$(sed -n 's/.*\[\([a-z-]*\)\].*/\1/p' "$EMMC/scheduler" 2>/dev/null)"
   snap swappiness "$(rd "$R/proc/sys/vm/swappiness")"
   snap schedstats "$(rd "$R/proc/sys/kernel/sched_schedstats")"
-  snap su_up "$(rd "$SU/up_rate_limit_us")"
-  snap su_down "$(rd "$SU/down_rate_limit_us")"
+  for _sd in $(su_dirs); do
+    _sk=$(su_key "$_sd")
+    snap "su_up$_sk" "$(rd "$_sd/up_rate_limit_us")"
+    snap "su_down$_sk" "$(rd "$_sd/down_rate_limit_us")"
+  done
   snap tch_eas "$(tch_get eas_boost)"
   snap tch_opp "$(tch_get touch_opp)"
   snap tch_dur "$(tch_get 'duration(ns)')"
@@ -210,11 +231,16 @@ gpu_margin() {
 # ramp <up us|rom> <down us|rom>: how long schedutil waits before it raises
 # (up) or lowers (down) the CPU speed after the load changed.
 ramp() {
-  up=$1; dn=$2
-  [ "$up" = rom ] && up=$(cfg_get snap_su_up "")
-  [ "$dn" = rom ] && dn=$(cfg_get snap_su_down "")
-  [ -n "$up" ] && wr "$SU/up_rate_limit_us" "$up"
-  [ -n "$dn" ] && wr "$SU/down_rate_limit_us" "$dn"
+  # Every cluster gets the same numbers; "rom" puts back each cluster's own
+  # kernel value (the per-cluster defaults of this kernel).
+  for _sd in $(su_dirs); do
+    _sk=$(su_key "$_sd")
+    _su=$1; _sw=$2
+    [ "$_su" = rom ] && _su=$(cfg_get "snap_su_up$_sk" "")
+    [ "$_sw" = rom ] && _sw=$(cfg_get "snap_su_down$_sk" "")
+    [ -n "$_su" ] && wr "$_sd/up_rate_limit_us" "$_su"
+    [ -n "$_sw" ] && wr "$_sd/down_rate_limit_us" "$_sw"
+  done
 }
 ramp_preset() {
   case "$1" in
@@ -1324,7 +1350,8 @@ status() {
   echo "NOW_iosched=$(sed -n 's/.*\[\([a-z-]*\)\].*/\1/p' "$R/sys/block/mmcblk0/queue/scheduler" 2>/dev/null)"
   echo "NOW_swappiness=$(rd "$R/proc/sys/vm/swappiness")"
   echo "NOW_schedstats=$(rd "$R/proc/sys/kernel/sched_schedstats")"
-  echo "NOW_ramp=$(rd "$SU/up_rate_limit_us")/$(rd "$SU/down_rate_limit_us")"
+  echo "NOW_ramp=$(su_get up_rate_limit_us)/$(su_get down_rate_limit_us)"
+  if [ -d "$SU6" ]; then echo "NOW_ramp_big=$(su_get up_rate_limit_us big)/$(su_get down_rate_limit_us big)"; fi
   echo "NOW_gpu_margin=$(rd "$GED_HAL/dvfs_margin_value")"
   echo "NOW_touch=$(tch_get eas_boost)/$(tch_get touch_opp)/$(tch_get 'duration(ns)')/$(tch_get 'time_to_last_touch(ms)')"
   echo "CPU_L_FREQS=$(freqs_of policy0)"
@@ -1767,7 +1794,7 @@ bench_run1() {
 # What the plan in use set, read back from the kernel (once per plan).
 bench_knobs() {
   cf=$R/sys/devices/system/cpu/cpufreq
-  echo "$1: little $(rd "$cf/policy0/scaling_min_freq")-$(rd "$cf/policy0/scaling_max_freq"), big $(rd "$cf/policy6/scaling_min_freq")-$(rd "$cf/policy6/scaling_max_freq"), GPU ceiling level $(rd "$GED_HAL/custom_upbound_gpu_freq" | cut -d' ' -f1) floor $(rd "$GED_PARAM/gpu_min_floor_khz"), headroom $(rd "$GED_HAL/dvfs_margin_value"), touch $(tch_get eas_boost)/$(tch_get touch_opp)/$(tch_get 'duration(ns)')/$(tch_get 'time_to_last_touch(ms)'), ramp $(rd "$SU/up_rate_limit_us")/$(rd "$SU/down_rate_limit_us")"
+  echo "$1: little $(rd "$cf/policy0/scaling_min_freq")-$(rd "$cf/policy0/scaling_max_freq"), big $(rd "$cf/policy6/scaling_min_freq")-$(rd "$cf/policy6/scaling_max_freq"), GPU ceiling level $(rd "$GED_HAL/custom_upbound_gpu_freq" | cut -d' ' -f1) floor $(rd "$GED_PARAM/gpu_min_floor_khz"), headroom $(rd "$GED_HAL/dvfs_margin_value"), touch $(tch_get eas_boost)/$(tch_get touch_opp)/$(tch_get 'duration(ns)')/$(tch_get 'time_to_last_touch(ms)'), ramp $(su_get up_rate_limit_us)/$(su_get down_rate_limit_us)$([ -d "$SU6" ] && echo " big $(su_get up_rate_limit_us big)/$(su_get down_rate_limit_us big)")"
 }
 
 # The result: header lines for the WebUI's issue link, then the text. The
