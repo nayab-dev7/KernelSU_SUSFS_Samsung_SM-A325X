@@ -841,6 +841,20 @@
         <div class="card-title">Right now</div>
         <div id="nowRows"></div>
       </div>
+
+      <div class="card">
+        <div class="card-title">Smart tweaks</div>
+        <div class="adv-item">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Heat-aware headroom (Default plan)</div>
+              <div class="setting-desc" id="smartState">Checking…</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="smartSw" /><span class="slider"></span></label>
+          </div>
+        </div>
+        <div id="smartRows"></div>
+      </div>
     </section>
 
     <!-- ADVANCED -->
@@ -1461,6 +1475,7 @@
       row.appendChild(el("span", "kv-val" + (r[2] ? " kv-" + r[2] : ""), r[1]));
       now.appendChild(row);
     });
+    renderSmart();
 
     // Advanced gate
     var agreed = st.CONSENT_advanced === "1";
@@ -1555,6 +1570,45 @@
     var p = String(v || "").split("/");
     if (p.length < 2 || p[0] === "") return "–";
     return "up " + p[0] + " µs · down " + p[1] + " µs";
+  }
+
+  // The smart tweaks card: what each tweak is and whether it is working.
+  function renderSmart() {
+    var s = st.SMART_STATE || "";
+    var has = st.KNOB_headroom === "1";
+    var live = s === "active";
+    var heat = st.SM_HEAT !== undefined ? st.SM_HEAT : "0";
+    var texts = {
+      off: "Off. The kernel's own values are used.",
+      nokernel: "This kernel build has no headroom and iowait knobs. Flash the newer build.",
+      standby: "Standing by: the " + (st.PLAN || "") + " plan sets its own values. It works in the Default plan.",
+      stopped: "Not running. Turn the switch off and on, or restart the phone.",
+      active: st.SM_SCREEN === "off" ? "Working, waiting (screen off)" :
+        "Working · CPU " + (st.SM_TEMP || "?") + " °C · heat " + heat + " %"
+    };
+    document.getElementById("smartState").textContent = texts[s] || "–";
+    var sw = document.getElementById("smartSw");
+    sw.checked = st.SMART === "on";
+    sw.disabled = !kernelOk() || !has;
+    var h = String(st.NOW_headroom || "").split("/");
+    var io = String(st.NOW_iowait || "").split("/");
+    var tail = has ? (live ? " · adjusted with the heat" : " · fixed values") : "";
+    var rows = [
+      ["Dual-cluster ramp", st.NOW_ramp_big ? "✓ little " + rampText(st.NOW_ramp) + " · big " + rampText(st.NOW_ramp_big) : "✗ one shared set (older kernel)", "prose"],
+      ["Headroom (little · big)", has ? "✓ " + (h[0] || "–") + " % · " + (h[1] || "–") + " %" + tail : "✗ not in this kernel"],
+      ["Iowait boost cap (little · big)", has ? "✓ " + (io[0] || "–") + " % · " + (io[1] || "–") + " %" + tail : "✗ not in this kernel"],
+      ["GPU headroom (GED)", st.KNOB_gpu === "1" ? "✓ " + (st.NOW_gpu_margin || "–") + " %" + (live ? " · adjusted with the heat" : "") : "✗ not found"],
+      ["Timer tick", st.TWEAK_hz ? "✓ " + st.TWEAK_hz + " Hz" : "–"]
+    ];
+    if (live && st.SM_TICKS !== undefined) rows.push(["Checks so far", st.SM_TICKS + " checks · " + (st.SM_WRITES || "0") + " changes"]);
+    var box = document.getElementById("smartRows");
+    box.textContent = "";
+    rows.forEach(function (r) {
+      var row = el("div", "kv-row");
+      row.appendChild(el("span", "kv-key", r[0]));
+      row.appendChild(el("span", "kv-val" + (r[2] ? " kv-" + r[2] : ""), r[1]));
+      box.appendChild(row);
+    });
   }
 
   var guardHealed = false;
@@ -2081,6 +2135,11 @@
     ksuExec(SCRIPT + "consent advanced").then(load);
   });
 
+  document.getElementById("smartSw").addEventListener("change", function (e) {
+    var on = e.target.checked;
+    if (!hasBridge()) { st.SMART = on ? "on" : "off"; st.SMART_STATE = on ? "active" : "off"; renderSmart(); return; }
+    run("smart " + (on ? "on" : "off"), on ? "Smart tweaks: on" : "Smart tweaks: off");
+  });
   document.getElementById("fastchargeSw").addEventListener("change", function (e) {
     var on = e.target.checked;
     if (!hasBridge()) { st.ADV_fastcharge = on ? "on" : "default"; return; }
