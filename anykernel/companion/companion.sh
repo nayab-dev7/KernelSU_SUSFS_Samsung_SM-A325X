@@ -177,6 +177,8 @@ snapshot_defaults() {
     _sk=$(su_key "$_sd")
     snap "su_up$_sk" "$(rd "$_sd/up_rate_limit_us")"
     snap "su_down$_sk" "$(rd "$_sd/down_rate_limit_us")"
+    snap "su_hr$_sk" "$(rd "$_sd/headroom_pct")"
+    snap "su_io$_sk" "$(rd "$_sd/iowait_boost_max_pct")"
   done
   snap tch_eas "$(tch_get eas_boost)"
   snap tch_opp "$(tch_get touch_opp)"
@@ -325,10 +327,11 @@ apply_plan() {
   # The heat guard holds the CPU's top speeds while it runs. So it ends first
   # (and puts the old plan's back), and starts again for the new plan.
   hg_stop
+  smart_stop
   case "$1" in
     default)
-      # Nothing of the module stays active: limits off, the kernel's and the
-      # ROM's own values back.
+      # Limits off, the kernel's and the ROM's own values back. The smart
+      # tweaks (smart_start below) are the one thing that runs in this plan.
       cpu_limits -1 -1 -1 -1
       wr "$GED_HAL/custom_upbound_gpu_freq" "$(cfg_get snap_gpu_ceil_level 0)"
       floor=$(cfg_get snap_gpu_floor "")
@@ -391,6 +394,7 @@ apply_plan() {
   esac
   cfg_set plan "$1"
   hg_start
+  smart_start
   ctl_tell
   log "plan: $1"
 }
@@ -977,6 +981,194 @@ hg_cmd() {
   esac
 }
 
+# ---------------------------------------------------------------- smart tweaks
+# One loop that follows the CPU temperature and moves four kernel knobs with
+# it, in small steps: the schedutil headroom and the iowait boost cap of each
+# cluster, and the GPU headroom (GED margin). Cool: more headroom. Warm: less,
+# step by step, so the frequencies do not drop all at once. It runs only in
+# the Default plan: the other plans set their own values (and the heat guard
+# works there). The kernel's own thermal system (PPM, CLATM) stays in charge
+# as before; this changes how fast the speed is chosen, not the limits.
+SM=$DATA/smart
+SM_T_COOL=480   # 48.0 C (tenths of a degree): full headroom up to here
+SM_T_HOT=680    # 68.0 C: the lowest headroom from here
+SM_NAP=${COMPANION_SM_NAP:-2}
+sm_rm() { for _f in "$@"; do rm -f "$SM/$_f"; done; }
+smart_on() { [ "$(cfg_get smart on)" = on ]; }
+smart_want() { smart_on && [ "$(cfg_get plan default)" = default ]; }
+# The kernel has the knobs (patch 0008): both clusters, both tunables.
+sm_knobs() {
+  [ -e "$SU0/headroom_pct" ] && [ -e "$SU6/headroom_pct" ] && \
+  [ -e "$SU0/iowait_boost_max_pct" ] && [ -e "$SU6/iowait_boost_max_pct" ]
+}
+sm_pid() { cat "$SM/pid" 2>/dev/null; }
+# By its command line, not kill -0 (see hg_alive).
+sm_alive() {
+  _sp=$(sm_pid)
+  case "$_sp" in ''|*[!0-9]*) return 1 ;; esac
+  case "$(tr '\000' ' ' 2>/dev/null < "/proc/$_sp/cmdline")" in *"companion.sh smart run"*) return 0 ;; esac
+  return 1
+}
+sm_screen_off() {
+  for _b in "$R/sys/class/leds/lcd-backlight/brightness" "$R/sys/class/backlight/panel0-backlight/brightness"; do
+    [ -r "$_b" ] || continue
+    [ "$(rd "$_b")" = 0 ] && return 0
+    return 1
+  done
+  return 1
+}
+# sm_lerp <cool value> <hot value> <heat 0-100>
+sm_lerp() { echo $(( $1 + ($2 - $1) * $3 / 100 )); }
+# sm_move <file> <target> <largest step> <dead band>: one small step toward
+# the target; nothing when it is within the dead band. A value that someone
+# else changed is simply taken as the new start.
+sm_move() {
+  [ -e "$1" ] || return 0
+  _c=$(rd "$1")
+  case "$_c" in ''|*[!0-9]*) return 0 ;; esac
+  _d=$(( $2 - _c )); _a=${_d#-}
+  [ "$_a" -lt "$4" ] && return 0
+  if [ "$_a" -gt "$3" ]; then
+    if [ "$_d" -gt 0 ]; then _n=$(( _c + $3 )); else _n=$(( _c - $3 )); fi
+  else _n=$2; fi
+  if wr "$1" "$_n"; then
+    SM_WRITES=$(( SM_WRITES + 1 ))
+    [ -f "$SM/touched" ] || : > "$SM/touched"
+  fi
+}
+sm_state() { # sm_state <temp C.1> <heat> <screen on|off>
+  { echo "SM_TEMP=$1"; echo "SM_HEAT=$2"; echo "SM_SCREEN=$3"
+    echo "SM_WRITES=$SM_WRITES"; echo "SM_TICKS=$SM_TICKS"; echo "SM_END=1"; } > "$SM/state.tmp" 2>/dev/null \
+    && mv "$SM/state.tmp" "$SM/state" 2>/dev/null
+}
+smart_run() {
+  SM_ID=$1
+  [ -n "$SM_ID" ] || return 1
+  cur=; read -r cur 2>/dev/null < "$SM/run"
+  [ "$cur" = "$SM_ID" ] || return 0
+  # A closed terminal or WebUI must not end it; USR1, TERM and INT end it the
+  # tidy way (see hg_run).
+  sm_quit=
+  trap '' HUP
+  trap 'sm_quit=1' INT TERM USR1
+  echo $$ > "$SM/pid"
+  SM_Z=$(bench_tz); SM_WRITES=0; SM_TICKS=0
+  gbase=$(cfg_get snap_gpu_margin ""); case "$gbase" in ''|*[!0-9]*) gbase= ;; esac
+  ema=; pe=; bias=0; f=0
+  log "smart: started"
+  while [ -z "$sm_quit" ]; do
+    cur=; read -r cur 2>/dev/null < "$SM/run"
+    [ "$cur" = "$SM_ID" ] || break
+    nap=$SM_NAP
+    t=; [ -n "$SM_Z" ] && read -r t 2>/dev/null < "$SM_Z/temp"
+    case "$t" in ''|*[!0-9]*) t= ;; esac
+    if [ -z "$t" ]; then
+      sm_state "?" 0 on; nap=10
+    elif sm_screen_off; then
+      sm_state "$(( t / 1000 ))" "$f" off; nap=10
+    else
+      t10=$(( t / 100 ))
+      if [ -z "$ema" ]; then ema=$t10; pe=$t10; fi
+      ema=$(( (ema * 3 + t10) / 4 ))
+      SM_TICKS=$(( SM_TICKS + 1 ))
+      # A quick rise (3 C or more within 3 looks) counts as warmer than it is.
+      if [ $(( SM_TICKS % 3 )) -eq 0 ]; then
+        if [ $(( ema - pe )) -ge 30 ]; then bias=25; else bias=0; fi
+        pe=$ema
+      fi
+      f=$(( (ema - SM_T_COOL) * 100 / (SM_T_HOT - SM_T_COOL) ))
+      [ "$f" -lt 0 ] && f=0
+      f=$(( f + bias )); [ "$f" -gt 100 ] && f=100
+      sm_move "$SU0/headroom_pct" "$(sm_lerp 135 120 "$f")" 3 2
+      sm_move "$SU6/headroom_pct" "$(sm_lerp 130 110 "$f")" 3 2
+      sm_move "$SU0/iowait_boost_max_pct" "$(sm_lerp 100 70 "$f")" 5 3
+      sm_move "$SU6/iowait_boost_max_pct" "$(sm_lerp 100 60 "$f")" 5 3
+      if [ -n "$gbase" ]; then
+        gc=$(( gbase + 10 )); [ "$gc" -gt 50 ] && gc=$(( gbase > 50 ? gbase : 50 ))
+        gh=$(( gbase - 10 )); [ "$gh" -lt 0 ] && gh=0
+        sm_move "$GED_HAL/dvfs_margin_value" "$(sm_lerp "$gc" "$gh" "$f")" 2 2
+      fi
+      sm_state "$(( ema / 10 )).$(( ema % 10 ))" "$f" on
+    fi
+    sleep "$nap" & sp=$!
+    wait "$sp" 2>/dev/null
+  done
+  log "smart: ended"
+}
+# The values from before the loop (the kernel's), put back. Only when the loop
+# changed something, so nothing is written that it never touched.
+sm_restore() {
+  [ -f "$SM/touched" ] || return 0
+  for _sd in $(su_dirs); do
+    _sk=$(su_key "$_sd")
+    _sv=$(cfg_get "snap_su_hr$_sk" ""); [ -n "$_sv" ] && wr "$_sd/headroom_pct" "$_sv"
+    _sv=$(cfg_get "snap_su_io$_sk" ""); [ -n "$_sv" ] && wr "$_sd/iowait_boost_max_pct" "$_sv"
+  done
+  gpu_margin rom
+  sm_rm touched
+  log "smart: values put back"
+}
+smart_stop() {
+  [ -d "$SM" ] || return 0
+  sm_rm run
+  if sm_alive; then
+    kill -USR1 "$(sm_pid)" 2>/dev/null
+    _i=0; while sm_alive && [ "$_i" -lt 40 ]; do sleep 0.1; _i=$(( _i + 1 )); done
+    if sm_alive; then kill -9 "$(sm_pid)" 2>/dev/null; log "smart: did not end by itself and was ended"; fi
+  fi
+  sm_rm pid state
+  sm_restore
+  return 0
+}
+smart_start() {
+  smart_want || return 0
+  sm_knobs || { log "smart: this kernel has no headroom/iowait knobs, not started"; return 0; }
+  sm_alive && return 0
+  mkdir -p "$SM" 2>/dev/null
+  _hid="$$-$(date +%s)"
+  echo "$_hid" > "$SM/run"
+  sm_rm pid state
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh "$MODDIR/companion.sh" smart run "$_hid" </dev/null >/dev/null 2>&1 &
+  else
+    nohup sh "$MODDIR/companion.sh" smart run "$_hid" </dev/null >/dev/null 2>&1 &
+  fi
+  _i=0; while [ ! -s "$SM/pid" ] && [ "$_i" -lt 60 ]; do sleep 0.05; _i=$(( _i + 1 )); done
+  return 0
+}
+smart_status() {
+  echo "SMART=$(cfg_get smart on)"
+  if sm_alive; then echo "SMART_RUNNING=1"; else echo "SMART_RUNNING=0"; fi
+  if sm_knobs; then echo "KNOB_headroom=1"; else echo "KNOB_headroom=0"; fi
+  if [ -e "$GED_HAL/dvfs_margin_value" ]; then echo "KNOB_gpu=1"; else echo "KNOB_gpu=0"; fi
+  if ! smart_on; then _st=off
+  elif ! sm_knobs; then _st=nokernel
+  elif [ "$(cfg_get plan default)" != default ]; then _st=standby
+  elif sm_alive; then _st=active
+  else _st=stopped; fi
+  echo "SMART_STATE=$_st"
+  echo "NOW_headroom=$(su_get headroom_pct)/$(su_get headroom_pct big)"
+  echo "NOW_iowait=$(su_get iowait_boost_max_pct)/$(su_get iowait_boost_max_pct big)"
+  [ -f "$SM/state" ] && grep -v '^SM_END' "$SM/state" 2>/dev/null
+  echo "TWEAK_hz=$(zcat "$R/proc/config.gz" 2>/dev/null | sed -n 's/^CONFIG_HZ=//p')"
+  return 0
+}
+smart_cmd() {
+  case "$1" in
+    run) shift; smart_run "$@" ;;
+    status) smart_status ;;
+    on|off)
+      kernel_ok || { echo "refused: $kernel_reason" >&2; return 2; }
+      snapshot_defaults
+      cfg_set smart "$1"
+      smart_stop
+      [ "$1" = on ] && smart_start
+      log "smart tweaks: $1"
+      echo "ok" ;;
+    *) echo "usage: companion.sh smart status|on|off" >&2; return 1 ;;
+  esac
+}
+
 # -------------------------------------------------------------------- Advanced
 # Each key has the value "default" (leave the kernel's own value alone) or one
 # of its own values. SUSFS settings are not here on purpose: see susfs_handlers.
@@ -1359,6 +1551,7 @@ status() {
   echo "GPU_FREQS=$(gpu_table | cut -d' ' -f2 | tr '\n' ' ' | sed 's/ *$//')"
   for k in $custom_keys; do echo "CUSTOM_$k=$(custom_get "$k")"; done
   hg_status
+  smart_status
   echo "LUMI_STATE=$(lumi_state)"
   echo "LUMI_VERSION=$(prop ro.lumi.version)"
   echo "CONSENT_ultra=$(cfg_get consent_ultra 0)"
@@ -2143,6 +2336,8 @@ case "$1" in
   # file under it. A shell reads a script as it goes, so it must never read
   # on after the loop.
   heatguard) shift; hg_cmd "$@"; exit $? ;;
+  # The smart loop, same reason for the exit.
+  smart) shift; smart_cmd "$@"; exit $? ;;
   # The heat guard check lives in a file of its own, read only for this.
   heatcheck)
     shift
@@ -2165,11 +2360,13 @@ case "$1" in
     # What a heat guard left behind before the restart (apply_plan does the
     # same, but is not called for Default).
     hg_stop
+    sm_rm run pid state touched
     [ "$plan" = default ] || apply_plan "$plan"
     for k in $adv_keys; do
       [ "$(cfg_get "adv_$k" default)" = default ] || apply_adv "$k"
     done
     rm -f "$CFG/lumi_io"
+    smart_start
     log "boot: plan $plan applied" ;;
   diag) diag ;;
   logs) logs ;;
