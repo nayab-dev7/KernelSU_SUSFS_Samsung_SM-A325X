@@ -295,6 +295,8 @@ apply_fix proven "$ROOT/patches/kernel/0004-ipv4-list-rcv-single-delivery.patch"
 # Per-cluster schedutil: little and big cluster get their own tunables and
 # defaults (see the patch header). Not booted on a phone yet.
 apply_fix proven "$ROOT/patches/kernel/0007-per-cluster-schedutil.patch"
+# Headroom and iowait boost cap per cluster (defaults = the old behaviour).
+apply_fix proven "$ROOT/patches/kernel/0008-schedutil-headroom-iowait.patch"
 # GPU floor as a frequency, adjustable at run time (see the patch header).
 # Valhall build only: the stock-GPU patch removes the floor altogether.
 if [[ -z "${KERNEL_GPU_PATCH:-}" ]]; then
