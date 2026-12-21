@@ -1,0 +1,147 @@
+Schedutil: per-policy headroom and iowait boost cap.
+
+Two new tunables in every schedutil folder (policy0 = little, policy6 = big):
+
+  headroom_pct (100-200, default 125)
+      The frequency headroom of schedutil. Until now this was the fixed
+      scheduler-wide capacity_margin (1.25 = 125 %). Here it is a value of the
+      policy, so each cluster can have its own. The scheduler's own use of
+      capacity_margin (task placement) is not touched.
+
+  iowait_boost_max_pct (0-100, default 100)
+      Cap of the iowait boost in percent of the CPU capacity. 0 switches the
+      boost off for the policy.
+
+With the defaults the behaviour is the same as before this patch.
+
+diff --git a/kernel/sched/cpufreq_schedutil.c b/kernel/sched/cpufreq_schedutil.c
+index dddb025..915fa56 100644
+--- a/kernel/sched/cpufreq_schedutil.c
++++ b/kernel/sched/cpufreq_schedutil.c
+@@ -34,6 +34,10 @@ struct sugov_tunables {
+ 	struct gov_attr_set attr_set;
+ 	unsigned int up_rate_limit_us;
+ 	unsigned int down_rate_limit_us;
++	/* A325X: frequency headroom in percent (125 = the old fixed 1.25). */
++	unsigned int headroom_pct;
++	/* A325X: cap of the iowait boost in percent of the CPU capacity (0 = off). */
++	unsigned int iowait_boost_max_pct;
+ };
+ 
+ struct sugov_policy {
+@@ -227,9 +231,12 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
+ 	struct cpufreq_policy *policy = sg_policy->policy;
+ 	unsigned int freq = arch_scale_freq_invariant() ?
+ 				policy->cpuinfo.max_freq : policy->cur;
++	/* A325X: headroom per policy (125 % = capacity_margin 1280). */
++	unsigned int margin = READ_ONCE(sg_policy->tunables->headroom_pct) *
++				SCHED_CAPACITY_SCALE / 100;
+ 
+ 	freq = freq * util / max;
+-	freq = freq / SCHED_CAPACITY_SCALE * capacity_margin;
++	freq = freq / SCHED_CAPACITY_SCALE * margin;
+ 
+ 	sg_policy->cached_raw_freq = freq;
+ #ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
+@@ -257,12 +264,17 @@ static void sugov_get_util(unsigned long *util, unsigned long *max, int cpu)
+ static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
+ 				   unsigned int flags)
+ {
+-	unsigned int max_boost;
++	unsigned int max_boost, iowait_pct;
+ 
+ 	if (flags & SCHED_CPUFREQ_IOWAIT) {
+ 		if (sg_cpu->iowait_boost_pending)
+ 			return;
+ 
++		/* A325X: 0 switches the iowait boost off for this policy. */
++		iowait_pct = READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost_max_pct);
++		if (!iowait_pct)
++			return;
++
+ 		sg_cpu->iowait_boost_pending = true;
+ 
+ 		/*
+@@ -277,6 +289,8 @@ static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
+ 		 */
+ 		max_boost = sg_cpu->iowait_boost_max;
+ 		max_boost = uclamp_util(cpu_rq(sg_cpu->cpu), max_boost);
++		/* A325X: cap in percent of the CPU capacity. */
++		max_boost = max_boost * iowait_pct / 100;
+ 
+ 		if (sg_cpu->iowait_boost) {
+ 			sg_cpu->iowait_boost <<= 1;
+@@ -665,12 +679,62 @@ int schedutil_set_up_rate_limit_us(int cpu, unsigned int rate_limit_us)
+ }
+ EXPORT_SYMBOL(schedutil_set_up_rate_limit_us);
+ 
++/* A325X: headroom_pct, 100-200 (125 = default). */
++static ssize_t headroom_pct_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++
++	return sprintf(buf, "%u\n", READ_ONCE(tunables->headroom_pct));
++}
++
++static ssize_t headroom_pct_store(struct gov_attr_set *attr_set,
++				  const char *buf, size_t count)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++	unsigned int val;
++
++	if (kstrtouint(buf, 10, &val))
++		return -EINVAL;
++	if (val < 100 || val > 200)
++		return -EINVAL;
++
++	WRITE_ONCE(tunables->headroom_pct, val);
++	return count;
++}
++
++/* A325X: iowait_boost_max_pct, 0-100 (100 = default, 0 = no iowait boost). */
++static ssize_t iowait_boost_max_pct_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++
++	return sprintf(buf, "%u\n", READ_ONCE(tunables->iowait_boost_max_pct));
++}
++
++static ssize_t iowait_boost_max_pct_store(struct gov_attr_set *attr_set,
++					  const char *buf, size_t count)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++	unsigned int val;
++
++	if (kstrtouint(buf, 10, &val))
++		return -EINVAL;
++	if (val > 100)
++		return -EINVAL;
++
++	WRITE_ONCE(tunables->iowait_boost_max_pct, val);
++	return count;
++}
++
+ static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
+ static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
++static struct governor_attr headroom_pct = __ATTR_RW(headroom_pct);
++static struct governor_attr iowait_boost_max_pct = __ATTR_RW(iowait_boost_max_pct);
+ 
+ static struct attribute *sugov_attributes[] = {
+ 	&up_rate_limit_us.attr,
+ 	&down_rate_limit_us.attr,
++	&headroom_pct.attr,
++	&iowait_boost_max_pct.attr,
+ 	NULL
+ };
+ 
+@@ -843,6 +907,10 @@ static int sugov_init(struct cpufreq_policy *policy)
+ 		}
+ 	}
+ 
++	/* A325X: same behaviour as before until a tunable is changed. */
++	tunables->headroom_pct = 125;
++	tunables->iowait_boost_max_pct = 100;
++
+ 	policy->governor_data = sg_policy;
+ 	sg_policy->tunables = tunables;
+ 
