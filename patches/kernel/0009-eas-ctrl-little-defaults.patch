@@ -1,0 +1,32 @@
+MediaTek eas_ctrl: keep the little cluster's down rate limit of the per-cluster setup.
+
+With per-cluster schedutil tunables (patch 0007) the MediaTek perfmgr code
+(eas_ctrl) writes its default throttle only to cpu 0, i.e. the little cluster,
+because CONFIG_CPUFREQ_HAVE_GOVERNOR_PER_POLICY is not set in this config.
+Its default (down 1000 us) replaced the little cluster's 8000 us seen on a
+phone (little: up 1000 / down 1000, big: up 500 / down 12000).
+
+This sets the default to the little cluster's own values (down 8000 us, up
+1000 us). Boost requests still override it while they are active, as before;
+the big cluster is not touched.
+
+diff --git a/drivers/misc/mediatek/performance/boost_ctrl/eas_ctrl/eas_ctrl.c b/drivers/misc/mediatek/performance/boost_ctrl/eas_ctrl/eas_ctrl.c
+index 2173f087c..6088171cf 100644
+--- a/drivers/misc/mediatek/performance/boost_ctrl/eas_ctrl/eas_ctrl.c
++++ b/drivers/misc/mediatek/performance/boost_ctrl/eas_ctrl/eas_ctrl.c
+@@ -1598,7 +1598,14 @@ int eas_ctrl_init(struct proc_dir_entry *parent)
+ 	perf_sched_big_task_rotation = 0;
+ 	perf_sched_stune_task_thresh = -1;
+ 
+-	default_schedplus_down_throttle_ns = 1000000;
++	/*
++	 * A325X: with per-cluster schedutil tunables this default is written to
++	 * cpu 0 (the little cluster) only, and it replaces the value the governor
++	 * starts with. Use the little cluster's own defaults (up 1000 us, down
++	 * 8000 us, see the per-cluster schedutil patch) so that they stay in
++	 * effect. The big cluster is not touched here.
++	 */
++	default_schedplus_down_throttle_ns = 8000000;
+ 	default_schedplus_up_throttle_ns = 1000000;
+ 	default_schedplus_sync_flag = 1;
+ 	cur_schedplus_down_throttle_ns = -1;
